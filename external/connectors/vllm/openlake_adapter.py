@@ -17,6 +17,7 @@ from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import (
     BlockHashListWithBlockSize,
     KVCacheBlock,
@@ -511,9 +512,10 @@ def _group_key_spaces(vllm_config, kv_cache_config):
         not isinstance(deployment_revision, str) or not deployment_revision.strip()
     ):
         raise ValueError("openlake_model_revision must be a non-empty string")
-    # Version and frame the fields unambiguously; never reuse pre-revision keys.
+    # Version and frame the fields unambiguously; never reuse older keys
+    # (v2 entries of hybrid models can hold vLLM's null block).
     tag_source = json.dumps(
-        ["openlake-kv-v2", model_name, revision, deployment_revision,
+        ["openlake-kv-v3", model_name, revision, deployment_revision,
          cache_prefix, compression_tag],
         separators=(",", ":"), ensure_ascii=True,
     ).encode("utf-8")
@@ -855,6 +857,7 @@ class KVCacheSendingThread(KVTransferThread):
             for group in self.group_keys:
                 put_step = self.replication_factors[group.g_idx]
                 put_step_rank = (self.tp_rank + group.g_idx) % put_step
+                blocks = req_meta.block_ids[group.g_idx]
                 for start, end, block_hash in group.process_tokens(
                     token_len,
                     req_meta.block_hashes,
@@ -863,7 +866,18 @@ class KVCacheSendingThread(KVTransferThread):
                     put_step=put_step,
                     put_step_rank=put_step_rank,
                 ):
-                    entries.append((group, start // group.block_size, block_hash))
+                    chunk_idx = start // group.block_size
+                    if chunk_idx >= len(blocks):
+                        logger.debug(
+                            "no source block for chunk %d of group %d (req=%s)",
+                            chunk_idx, group.g_idx, req_id,
+                        )
+                        continue
+                    # vLLM's null block is a shared placeholder (SWA blocks
+                    # outside the window, Mamba align-mode positions), not KV.
+                    if blocks[chunk_idx] == NULL_BLOCK_ID:
+                        continue
+                    entries.append((group, chunk_idx, block_hash))
                     keys.append(
                         group.key_for(block_hash, self.namespaces[group.g_idx])
                     )
@@ -1649,10 +1663,17 @@ class OpenLakeScheduler:
             return 0, False
         token_len = request.num_tokens // self._sched_bs * self._sched_bs
         exists = self._gather_exists(request.block_hashes, token_len)
+        pool = _ExistsPool(self._hash_bs, exists)
         _, ext = self._coord.find_longest_cache_hit(
-            request.block_hashes, token_len, _ExistsPool(self._hash_bs, exists))
+            request.block_hashes, token_len, pool)
         if ext == request.num_tokens:
             ext = max_external_tokens
+            # Exact class: FA subclasses (RSWA, sink) get the search too; harmless.
+            if any(g.manager is not FullAttentionManager for g in self._group_keys):
+                # Search again below the last token: a hybrid group may have
+                # no key there (Mamba align stores only chunk-end states).
+                _, ext = self._coord.find_longest_cache_hit(
+                    request.block_hashes, max_external_tokens, pool)
         need = ext - num_computed_tokens
         if need <= 0:
             return 0, False
